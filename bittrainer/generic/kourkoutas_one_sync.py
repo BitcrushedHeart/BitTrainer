@@ -23,7 +23,12 @@ import torch
 #: Off only for the equivalence test, which trains the library's own method beside it.
 ENABLED = True
 
-_EXPECTED = ("layer_info", "layer_state", "_get_or_init_layer_ema_tensor", "last_beta2_stats")
+_EXPECTED = (
+    "layer_info",
+    "layer_state",
+    "_get_or_init_layer_ema_tensor",
+    "last_beta2_stats",
+)
 
 
 def prepare_step(self, current_step: int, device) -> None:
@@ -35,18 +40,28 @@ def prepare_step(self, current_step: int, device) -> None:
 
     for layer_key, info in self.layer_info.items():
         group = info["group_ref"]
-        if not group.get("kourkoutas_beta", False) and not group.get("adam_kourkoutas_beta", False):
+        if not group.get("kourkoutas_beta", False) and not group.get(
+            "adam_kourkoutas_beta", False
+        ):
             continue
-        r_ema_tensor = self._get_or_init_layer_ema_tensor(layer_key, info["params"], device)
+        r_ema_tensor = self._get_or_init_layer_ema_tensor(
+            layer_key, info["params"], device
+        )
         accumulator = self.layer_state[layer_key]["sum_sq_accumulator"]
         pooled_grad_norm = torch.sqrt(accumulator)
 
         prefix = "adam_" if group.get("adam_kourkoutas_beta", False) else ""
-        ema_alpha = group.get(f"{prefix}ema_alpha", master_defaults[f"{prefix}ema_alpha"])
+        ema_alpha = group.get(
+            f"{prefix}ema_alpha", master_defaults[f"{prefix}ema_alpha"]
+        )
         betas_tuple = group.get(f"{prefix}betas", master_defaults[f"{prefix}betas"])
         beta2_max = betas_tuple[1]
-        beta2_min = group.get(f"{prefix}beta2_min", master_defaults[f"{prefix}beta2_min"])
-        tiny_spike = group.get(f"{prefix}tiny_spike", master_defaults[f"{prefix}tiny_spike"])
+        beta2_min = group.get(
+            f"{prefix}beta2_min", master_defaults[f"{prefix}beta2_min"]
+        )
+        tiny_spike = group.get(
+            f"{prefix}tiny_spike", master_defaults[f"{prefix}tiny_spike"]
+        )
         k_warmup_steps = group.get(
             f"{prefix}k_warmup_steps", master_defaults[f"{prefix}k_warmup_steps"]
         )
@@ -69,7 +84,11 @@ def prepare_step(self, current_step: int, device) -> None:
         # one stream runs in order, so zeroing now cannot change it.
         accumulator.zero_()
 
-    scalars = [b.reshape(()) for (_, as_float), b in zip(layers, beta2s, strict=True) if as_float]
+    scalars = [
+        b.reshape(())
+        for (_, as_float), b in zip(layers, beta2s, strict=True)
+        if as_float
+    ]
     values = iter(torch.stack(scalars).tolist() if scalars else [])
     beta2_log = []
     for (layer_key, as_float), beta2 in zip(layers, beta2s, strict=True):
@@ -78,13 +97,20 @@ def prepare_step(self, current_step: int, device) -> None:
         beta2_log.append(final)
 
     if beta2_log:
-        means = [b.mean().item() if isinstance(b, torch.Tensor) else float(b) for b in beta2_log]
+        means = [
+            b.mean().item() if isinstance(b, torch.Tensor) else float(b)
+            for b in beta2_log
+        ]
         self.last_beta2_stats = {"mean": sum(means) / len(means)}
 
 
 def apply(optimizer) -> None:
     """Give *optimizer*'s Kourkoutas helper the one-read :func:`prepare_step`."""
     helper = getattr(optimizer, "kourkoutas_helper", None)
-    if not ENABLED or helper is None or not all(hasattr(helper, name) for name in _EXPECTED):
+    if (
+        not ENABLED
+        or helper is None
+        or not all(hasattr(helper, name) for name in _EXPECTED)
+    ):
         return
     helper.prepare_step = types.MethodType(prepare_step, helper)

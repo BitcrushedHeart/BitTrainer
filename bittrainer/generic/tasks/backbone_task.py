@@ -244,6 +244,11 @@ class BackboneTask(TrainingTask):
         self.validation_split = float(c.get("validation_split") or 0.15)
         self.model_size = request.get("convnextv2_size") or "nano"
         self.patience = int(c.get("patience") or c.get("early_stopping_patience") or 0)
+        # Images per optimizer step (Bitcrush ISSUE-1754): batches are accumulated
+        # until this many have gone through, so Prodigy_adv's fixed per-step cost
+        # (thousands of small kernels) is paid once per that many. None: every
+        # batch is a step, as before.
+        self.effective_batch_size = c.get("effective_batch_size")
         self.use_ema = bool(c.get("use_ema", True))
         self.ema_decay = float(c.get("ema_decay") or 0.9999)
         self.use_cosine = bool(c.get("use_cosine", True))
@@ -1079,6 +1084,16 @@ class BackboneTask(TrainingTask):
             grad_scale=self._grad_scale,
         )
 
+    def _accumulation(self, train_loader) -> int:
+        """Batches per optimizer step for this loader: the effective batch over
+        the loader's own batch size (the main phase and the tail differ), at
+        least one."""
+        wanted = self.effective_batch_size
+        batch = getattr(train_loader, "batch_size", None) or 0
+        if not wanted or batch <= 0:
+            return 1
+        return max(1, round(int(wanted) / int(batch)))
+
     def train_epoch(
         self,
         ctx: TaskContext,
@@ -1099,6 +1114,27 @@ class BackboneTask(TrainingTask):
         total_batches = len(train_loader)
         started = time.perf_counter()
         self._start_skip_count(scaler)
+        accum = self._accumulation(train_loader)
+        pending = 0  # batches whose gradients wait for the next optimizer step
+        clip = self.clip_grad_norm and self.clip_grad_norm > 0
+
+        def _optimizer_step() -> None:
+            if scaler is not None:
+                scaler.unscale_(optimizer)
+                if clip:
+                    clip_gradients(model, self.clip_grad_norm)
+                scaler.step(optimizer)
+                scaler.update()
+                self._count_skip(scaler)
+            else:
+                if clip:
+                    clip_gradients(model, self.clip_grad_norm)
+                optimizer.step()
+            if self.ema is not None:
+                self.ema.update(model)
+            self.step += 1
+
+        stopped = False
         for images, binary_labels, group_labels in train_loader:
             if self.cancel_event is not None and self.cancel_event.is_set():
                 raise bb.BackboneTrainingCancelled
@@ -1106,7 +1142,8 @@ class BackboneTask(TrainingTask):
                 # Step cap reached — ask the core to stop at the next epoch boundary.
                 self.steps_stop_event.set()
                 break
-            optimizer.zero_grad(set_to_none=True)
+            if pending == 0:
+                optimizer.zero_grad(set_to_none=True)
             images = images.to(device, non_blocking=True)
             if self.channels_last:
                 images = images.contiguous(memory_format=torch.channels_last)
@@ -1129,31 +1166,21 @@ class BackboneTask(TrainingTask):
                 )
             if loss is None:
                 continue
-            clip = self.clip_grad_norm and self.clip_grad_norm > 0
             if self._dry_run:
                 # A step for its memory only (see _dry_step): the backward pass
                 # is the peak. No update of the weights, the scaler or the EMA.
                 (scaler.scale(loss) if scaler is not None else loss).backward()
                 break
-            if scaler is not None:
-                # fp16: backward on the scaled loss, then unscale so the clipper
-                # sees true gradient norms. The scaler skips the optimizer step
-                # (and backs its scale off) when a gradient came back inf/nan.
-                scaler.scale(loss).backward()
-                scaler.unscale_(optimizer)
-                if clip:
-                    clip_gradients(model, self.clip_grad_norm)
-                scaler.step(optimizer)
-                scaler.update()
-                self._count_skip(scaler)
-            else:
-                loss.backward()
-                if clip:
-                    clip_gradients(model, self.clip_grad_norm)
-                optimizer.step()
-            if self.ema is not None:
-                self.ema.update(model)
-            self.step += 1
+            # fp16: backward on the scaled loss; the step unscales first so the
+            # clipper sees true gradient norms, and the scaler skips the step (and
+            # backs its scale off) when a gradient came back inf/nan. Accumulated
+            # batches each carry their share of the step's mean.
+            part = loss / accum if accum > 1 else loss
+            (scaler.scale(part) if scaler is not None else part).backward()
+            pending += 1
+            if pending >= accum:
+                _optimizer_step()
+                pending = 0
             epoch_loss += float(loss.detach())
             epoch_batches += 1
             images_seen += int(images.shape[0])
@@ -1169,7 +1196,13 @@ class BackboneTask(TrainingTask):
                     time.perf_counter() - started,
                 )
             if boundary_hook(epoch_batches) == "stop":  # pause backed up mid-epoch
+                stopped = True
                 break
+        if pending and not stopped and not self._dry_run:
+            # The epoch's last batches, fewer than a full step: step on them rather
+            # than drop them. (A pause backed up the weights before these; they are
+            # trained again on resume.)
+            _optimizer_step()
         self._train_seconds = time.perf_counter() - started
         self._train_images = images_seen
         return epoch_loss / max(epoch_batches, 1)
