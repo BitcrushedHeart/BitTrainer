@@ -14,6 +14,7 @@ import torch
 import torch.nn as nn
 from adv_optm import Prodigy_adv
 
+from bittrainer.generic import kourkoutas_one_sync
 from bittrainer.model import build_llrd_param_groups
 
 logger = logging.getLogger(__name__)
@@ -97,7 +98,7 @@ def make_optimizer(
         params = _split_no_decay_flat(model)
     else:
         params = model.parameters()
-    return Prodigy_adv(
+    optimizer = Prodigy_adv(
         params,
         lr=1.0,
         d_coef=0.9,
@@ -107,6 +108,9 @@ def make_optimizer(
         k_warmup_steps=50,
         cautious_wd=True,
     )
+    # One GPU read per step for Kourkoutas-beta, not one per layer (Bitcrush ISSUE-1754).
+    kourkoutas_one_sync.apply(optimizer)
+    return optimizer
 
 
 def optimizer_identity(*, llrd: bool, llrd_decay: float, wd_exclusions: bool) -> str:
