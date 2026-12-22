@@ -1571,11 +1571,14 @@ def _prepare_datasets_and_cache(
     *,
     cb: Callable[[dict], None],
     stop_event: object | None,
+    cache_pixels: bool = True,
 ) -> tuple[GroupDataset, GroupDataset, object | None, dict[tuple[int, int], int]]:
     """Build train/val datasets, warm the SmartCache, and count buckets.
 
     Shared verbatim by ``run_group_training`` and ``run_head_only_training`` so
-    both consume identical datasets and the same cached input tensors.
+    both consume identical datasets and the same cached input tensors. A
+    head-only run passes ``cache_pixels=False`` (Bitcrush ISSUE-1941): it
+    trains on pooled vectors, so the cache only indexes its images.
     """
     from bittrainer.smart_cache import _noop_callback, _never_stop
     from bittrainer.trainer import _stop_event_is_set
@@ -1783,6 +1786,7 @@ def _prepare_datasets_and_cache(
                     build_image_tensor,
                     num_workers=config.cache_workers,
                     stage_label="caching",
+                    pixels=cache_pixels,
                 )
             except CachingStoppedException:
                 logger.info("Caching interrupted by stop_event")

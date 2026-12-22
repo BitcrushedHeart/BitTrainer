@@ -474,11 +474,18 @@ def _binary_compare_promote(
     epochs_completed,
     num_positives,
     train_ds,
+    evaluate_fn: Callable[[nn.Module], dict] | None = None,
 ) -> dict:
     """Promote-if-better vs the incumbent and build the binary result dict.
 
     Extracted verbatim from ``run_training`` so the trainer's exception-wrapped
-    body ends in a single call (Bitcrush ISSUE-0405)."""
+    body ends in a single call (Bitcrush ISSUE-0405). ``evaluate_fn(model)``
+    replaces the pass over the val images (head-only: the stored vectors)."""
+    if evaluate_fn is None:
+
+        def evaluate_fn(scored: nn.Module) -> dict:
+            return evaluate(scored, val_loader, criterion, device, dtype)
+
     optimal_threshold = 0.5
     if best_checkpoint_path:
         if existing_best.exists() and not getattr(config, "auto_promote", False):
@@ -503,13 +510,7 @@ def _binary_compare_promote(
                     model_size=old_size, pretrained=False, dtype=dtype
                 ).to(device)
                 old_model.load_state_dict(old_sd)
-                old_val_result = evaluate(
-                    old_model,
-                    val_loader,
-                    criterion,
-                    device,
-                    dtype,
-                )
+                old_val_result = evaluate_fn(old_model)
                 # Compare old vs new at the tuned threshold (consistent with the
                 # per-epoch selection metric and with what inference serves).
                 old_metrics, old_threshold = _tuned_val_metrics(old_val_result)
@@ -549,13 +550,7 @@ def _binary_compare_promote(
                             ),
                         )
                     )
-                    val_result = evaluate(
-                        model,
-                        val_loader,
-                        criterion,
-                        device,
-                        dtype,
-                    )
+                    val_result = evaluate_fn(model)
                     optimal_threshold = find_optimal_threshold(
                         val_result["labels"],
                         val_result["probs"],
@@ -578,13 +573,7 @@ def _binary_compare_promote(
                         ),
                     ),
                 )
-                val_result = evaluate(
-                    model,
-                    val_loader,
-                    criterion,
-                    device,
-                    dtype,
-                )
+                val_result = evaluate_fn(model)
                 optimal_threshold = find_optimal_threshold(
                     val_result["labels"],
                     val_result["probs"],
@@ -601,7 +590,7 @@ def _binary_compare_promote(
                     ),
                 )
             )
-            val_result = evaluate(model, val_loader, criterion, device, dtype)
+            val_result = evaluate_fn(model)
             optimal_threshold = find_optimal_threshold(
                 val_result["labels"],
                 val_result["probs"],

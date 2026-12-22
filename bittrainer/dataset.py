@@ -563,7 +563,7 @@ class ConceptDataset(Dataset):
         bw, bh = int(bucket[0]), int(bucket[1])
 
         if self._cache is not None:
-            result = self._cache.get(sample["path"])
+            result = self._cache.get_for_pass(sample, self.samples)
             if result is not None:
                 tensor, _ = result
                 if tuple(tensor.shape[-2:]) == (bh, bw):

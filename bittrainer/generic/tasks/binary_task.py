@@ -67,6 +67,9 @@ class BinaryTask(TrainingTask):
     """Drives ``GenericTrainer`` for a single ConvNeXt V2 binary concept."""
 
     trainer_name = "binary"
+    # The image loop reads every tensor every epoch; a head-only run does not
+    # (Bitcrush ISSUE-1941) and only indexes its images.
+    cache_pixels = True
 
     def __init__(self, config: bt.TrainConfig) -> None:
         self.config = config
@@ -321,6 +324,7 @@ class BinaryTask(TrainingTask):
                         build_image_tensor,
                         num_workers=config.cache_workers,
                         stage_label="caching",
+                        pixels=self.cache_pixels,
                     )
                 except CachingStoppedException:
                     logger.info("Caching interrupted by stop_event")

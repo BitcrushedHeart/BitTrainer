@@ -30,6 +30,13 @@ encoded as a latin-1 ``str`` (~1.44x larger, ~5x slower to load). Readers
 accept both via :func:`payload_tensor`; ``CACHE_VERSION`` is deliberately
 unchanged so the formats coexist — ``bittrainer.tools.convert_cache_payloads``
 upgrades legacy files in place.
+
+Index-only entries (Bitcrush ISSUE-1941): a head-only run trains on one pooled
+vector per image and needs the pixels once, to make it. ``prepare(pixels=False)``
+records the content hash and mtime and writes no ``.pt``; such an entry carries
+``"pixels": false`` and ``get`` returns ``None`` for it. A pass that does read
+pixels builds them for the run (``materialise``) and ``discard_transient``
+removes them again.
 """
 
 from __future__ import annotations
@@ -42,11 +49,13 @@ import random
 import shutil
 import threading
 import time
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 import torch
+from torch.utils.data import get_worker_info
 
 try:
     import xxhash
@@ -67,6 +76,13 @@ _HASH_CHUNK = 65536
 _FLUSH_INTERVAL_SECONDS = 30.0
 _FLUSH_INTERVAL_ITEMS = 250
 _PROGRESS_MIN_INTERVAL = 0.25
+# Entry fields naming the build of an image, with the value an old entry implies.
+_BUILD_DEFAULTS = {
+    "resolution": None,
+    "skin_normalise": False,
+    "face_bbox_sig": "none",
+    "face_model_sig": "none",
+}
 
 
 def payload_tensor(cached: dict) -> torch.Tensor | None:
@@ -207,6 +223,10 @@ class SmartCache:
         self._last_flush_time = 0.0
         self._last_progress_time = 0.0
         self._cache_index: dict[str, Any] | None = None
+        # Pixels built for this run only, and the paths a pixel pass already
+        # asked for (see materialise / discard_transient).
+        self._transient_paths: set[str] = set()
+        self._materialise_asked: set[str] = set()
 
     # DataLoader workers on Windows spawn pickle the dataset graph, and the
     # dataset holds a reference to this cache. threading.Lock and any live
@@ -235,8 +255,15 @@ class SmartCache:
         *,
         num_workers: int = 4,
         stage_label: str = "caching",
+        pixels: bool = True,
+        transient: bool = False,
     ) -> dict[str, dict]:
         """Ensure every sample has a valid cache entry; build missing ones.
+
+        ``pixels=False`` indexes only: the content hash and mtime are recorded,
+        ``build_fn`` is never called and no ``.pt`` is written. ``transient``
+        marks the pixels this call builds as this run's, for
+        :meth:`discard_transient`.
 
         Each ``sample`` must contain ``path``, ``bucket`` (``(w, h)``), ``label``
         (int), ``split`` (``"train"``/``"val"``), ``concept_name`` (str), and
@@ -264,7 +291,7 @@ class SmartCache:
         # ------------------------------------------------------------------
         # Fast validation path — dir mtimes + spot check
         # ------------------------------------------------------------------
-        if self._fast_validate(by_path):
+        if self._fast_validate(by_path, pixels=pixels):
             n = len(self._cache_index["entries"])
             logger.info("SmartCache: fast validation passed (%d entries)", n)
             self._emit_progress(
@@ -294,7 +321,11 @@ class SmartCache:
             resolution = _bucket_to_resolution(sample["bucket"])
             entry = self._cache_index["entries"].get(path)
             if entry is not None:
-                status = self._validate_entry(path, entry, resolution, sample)
+                status = (
+                    self._validate_entry(path, entry, resolution, sample)
+                    if pixels
+                    else self._validate_index_entry(path, entry, resolution, sample)
+                )
                 if status == "valid":
                     # Usage fields (label/split/concept_name) can change without
                     # invalidating the tensor payload. Update them in-place so
@@ -344,7 +375,11 @@ class SmartCache:
         # Build missing entries
         # ------------------------------------------------------------------
         if to_build:
-            self._build_many(to_build, build_fn, num_workers=num_workers, stage_label=stage_label, stats=stats)
+            self._build_many(
+                to_build,
+                partial(self._build_one, build_fn=build_fn, pixels=pixels, transient=transient),
+                num_workers=num_workers, stage_label=stage_label, stats=stats,
+            )
 
         self._cache_index["last_validated"] = time.time()
         self._save_index()
@@ -366,7 +401,8 @@ class SmartCache:
         self._ensure_index_loaded()
         path = os.path.normpath(source_path)
         entry = self._cache_index["entries"].get(path)
-        if entry is None:
+        if entry is None or entry.get("pixels", True) is False:
+            # An index-only entry's file name can be another build's file.
             return None
         pt_path = self._pt_path(entry["cache_file"], 0)
         if not os.path.isfile(pt_path):
@@ -381,6 +417,67 @@ class SmartCache:
             return None
         metadata = {k: v for k, v in cached.items() if k != "tensor"}
         return tensor, metadata
+
+    def is_index_only(self, source_path: str) -> bool:
+        """True when *source_path* is indexed without pixels."""
+        self._ensure_index_loaded()
+        entry = self._cache_index["entries"].get(os.path.normpath(source_path))
+        return entry is not None and entry.get("pixels", True) is False
+
+    def get_for_pass(self, sample: dict, split_samples: list[dict]) -> tuple[torch.Tensor, dict] | None:
+        """:meth:`get` for a dataset read.
+
+        The first read of an index-only entry means a pass over the images is
+        starting (a head-only run scoring an incumbent on another trunk), so
+        the whole split's pixels are built now, in parallel, for this run only.
+        Never from a DataLoader worker, and once per path.
+        """
+        path = os.path.normpath(str(sample["path"]))
+        result = self.get(path)
+        if result is not None or path in self._materialise_asked or not self.is_index_only(path):
+            return result
+        if get_worker_info() is not None:
+            return None
+        self._materialise_asked.update(os.path.normpath(str(s["path"])) for s in split_samples)
+        self.materialise(split_samples)
+        return self.get(path)
+
+    def materialise(self, samples: list[dict], *, num_workers: int = 8) -> None:
+        """Build the pixels of *samples* for this run (see :meth:`discard_transient`)."""
+        from bittrainer.cache_builders import build_image_tensor
+
+        logger.info("SmartCache: building pixels for a pass over %d samples", len(samples))
+        self.prepare(samples, build_image_tensor, num_workers=num_workers, transient=True)
+
+    def discard_transient(self) -> int:
+        """Delete the pixel files this run built for itself; keep their index entries.
+
+        Every entry pointing at one of those files (a deduped twin path too)
+        becomes index-only. Returns the number of files removed.
+        """
+        if not self._transient_paths:
+            return 0
+        self._ensure_index_loaded()
+        entries = self._cache_index["entries"]
+        with self._index_lock:
+            files = {
+                entries[p]["cache_file"]
+                for p in self._transient_paths
+                if p in entries and entries[p].get("pixels", True)
+            }
+            for entry in entries.values():
+                if entry.get("cache_file") in files:
+                    entry["pixels"] = False
+            self._transient_paths = set()
+        removed = 0
+        for cache_file in files:
+            try:
+                os.remove(self._pt_path(cache_file, 0))
+                removed += 1
+            except OSError:
+                pass
+        self._save_index(compact=True)
+        return removed
 
     def content_hash(self, source_path: str) -> str | None:
         """Return the cached content hash for *source_path*, or ``None``.
@@ -416,6 +513,8 @@ class SmartCache:
 
         samples: list[dict] = []
         for path, entry in entries.items():
+            if entry.get("pixels", True) is False:
+                continue  # indexed for its hash only: no pixels to train on
             if entry.get("modeltype") != self.modeltype:
                 raise RuntimeError(
                     f"Cache modeltype mismatch for '{path}': cached as "
@@ -511,7 +610,7 @@ class SmartCache:
         all_cache_files: dict[str, int] = {}  # cache_file -> size
         for path, entry in entries.items():
             cf = entry.get("cache_file", "")
-            if not cf:
+            if not cf or entry.get("pixels", True) is False:
                 continue
             pt_path = cache_dir / f"{cf}_1.pt"
             if cf not in all_cache_files and pt_path.is_file():
@@ -601,6 +700,8 @@ class SmartCache:
 
         referenced = set()
         for entry in entries.values():
+            if entry.get("pixels", True) is False:
+                continue
             cf = entry.get("cache_file", "")
             pt_path = cache_dir / f"{cf}_1.pt"
             referenced.add(os.path.normpath(str(pt_path)))
@@ -727,6 +828,8 @@ class SmartCache:
             return "resolution_changed"
         if entry.get("cache_version", 0) != CACHE_VERSION:
             return "version_changed"
+        if entry.get("pixels", True) is False:
+            return "missing_pt"
 
         # Build-signature fields: anything that affects the cached tensor bytes.
         if bool(entry.get("skin_normalise", False)) != bool(sample.get("skin_normalise", False)):
@@ -755,6 +858,67 @@ class SmartCache:
             return "missing_pt"
         return "valid"
 
+    def _validate_index_entry(self, path: str, entry: dict, resolution: str, sample: dict) -> str:
+        """Validate an entry for a run that needs the content hash only.
+
+        The hash depends on the file alone, so a resolution or crop change
+        never re-reads it: the entry is re-pointed at the requested build and
+        marked as holding no pixels (a file on disk is another build's).
+        """
+        if entry.get("modeltype") != self.modeltype:
+            return "modeltype_changed"
+        if entry.get("cache_version", 0) != CACHE_VERSION:
+            return "version_changed"
+        try:
+            current_mtime = os.path.getmtime(path)
+            if current_mtime != entry.get("mtime"):
+                if not entry.get("hash") or _hash_file(path) != entry["hash"]:
+                    return "content_changed"
+                entry["mtime"] = current_mtime
+        except OSError:
+            return "missing"
+
+        build = self._build_fields(sample, resolution)
+        same_build = all(entry.get(k, d) == build[k] for k, d in _BUILD_DEFAULTS.items())
+        if (
+            same_build
+            and entry.get("pixels", True)
+            and os.path.isfile(self._pt_path(entry["cache_file"], 0))
+        ):
+            return "valid"
+        entry.update(build, cache_file=self._make_cache_file(entry["hash"], resolution), pixels=False)
+        return "valid"
+
+    def _build_fields(self, sample: dict, resolution: str) -> dict:
+        """The entry fields naming which build of the image the pixels are."""
+        return {
+            "resolution": resolution,
+            "skin_normalise": bool(sample.get("skin_normalise", False)),
+            "face_bbox_sig": _bbox_sig(sample.get("face_bbox")),
+            "face_model_sig": self.face_model_sig,
+        }
+
+    def _new_entry(
+        self, sample: dict, file_hash: str, mtime: float, cache_file: str, *, pixels: bool = True
+    ) -> dict:
+        path = sample["path"]
+        entry = {
+            "filename": os.path.basename(path),
+            "filepath": path,
+            "hash": file_hash,
+            "mtime": mtime,
+            "modeltype": self.modeltype,
+            "cache_file": cache_file,
+            "cache_version": CACHE_VERSION,
+            "label": _label_to_storage(sample.get("label", 0)),
+            "split": str(sample.get("split", "")),
+            "concept_name": str(sample.get("concept_name", "")),
+            **self._build_fields(sample, _bucket_to_resolution(sample["bucket"])),
+        }
+        if not pixels:
+            entry["pixels"] = False
+        return entry
+
     def _refresh_entry_usage(self, entry: dict, sample: dict) -> None:
         """Rewrite label/split/concept_name on an otherwise-valid entry.
 
@@ -766,7 +930,7 @@ class SmartCache:
         entry["split"] = str(sample.get("split", ""))
         entry["concept_name"] = str(sample.get("concept_name", ""))
 
-    def _fast_validate(self, by_path: dict[str, dict]) -> bool:
+    def _fast_validate(self, by_path: dict[str, dict], *, pixels: bool = True) -> bool:
         last_validated = self._cache_index.get("last_validated")
         if last_validated is None:
             return False
@@ -784,6 +948,8 @@ class SmartCache:
             if entry.get("modeltype") != self.modeltype:
                 return False
             if entry.get("cache_version", 0) != CACHE_VERSION:
+                return False
+            if pixels and entry.get("pixels", True) is False:
                 return False
             expected_res = _bucket_to_resolution(by_path[path]["bucket"])
             if entry.get("resolution") != expected_res:
@@ -820,7 +986,7 @@ class SmartCache:
                 current_mtime = 0
             if current_mtime != entry.get("mtime"):
                 return False
-            if not os.path.isfile(self._pt_path(entry["cache_file"], 0)):
+            if pixels and not os.path.isfile(self._pt_path(entry["cache_file"], 0)):
                 return False
 
         return True
@@ -853,7 +1019,7 @@ class SmartCache:
                 return False
             for existing_path in candidates:
                 existing = self._cache_index["entries"].get(existing_path)
-                if existing is None:
+                if existing is None or existing.get("pixels", True) is False:
                     continue
                 if existing.get("modeltype") != self.modeltype:
                     continue
@@ -873,22 +1039,9 @@ class SmartCache:
                 # Reuse the existing .pt via a new entry pointing at the same cache_file.
                 # Usage fields (label/split/concept_name) come from the current caller,
                 # not the first writer — each concept keeps its own view.
-                self._cache_index["entries"][path] = {
-                    "filename": os.path.basename(path),
-                    "filepath": path,
-                    "hash": file_hash,
-                    "mtime": mtime,
-                    "modeltype": self.modeltype,
-                    "resolution": resolution,
-                    "cache_file": cache_file,
-                    "cache_version": CACHE_VERSION,
-                    "label": _label_to_storage(sample.get("label", 0)),
-                    "split": str(sample.get("split", "")),
-                    "concept_name": str(sample.get("concept_name", "")),
-                    "skin_normalise": skin,
-                    "face_bbox_sig": bbox_sig,
-                    "face_model_sig": self.face_model_sig,
-                }
+                self._cache_index["entries"][path] = self._new_entry(
+                    sample, file_hash, mtime, cache_file
+                )
                 self._add_to_hash_index(file_hash, path)
                 return True
             return False
@@ -903,6 +1056,9 @@ class SmartCache:
         self,
         sample: dict,
         build_fn: Callable[[dict], np.ndarray],
+        *,
+        pixels: bool = True,
+        transient: bool = False,
     ) -> tuple[str, str]:
         path = sample["path"]
         resolution = _bucket_to_resolution(sample["bucket"])
@@ -916,6 +1072,15 @@ class SmartCache:
             file_hash = _hash_file(path)
         except OSError as exc:
             return path, f"hash_failed:{exc}"
+
+        if not pixels:
+            with self._index_lock:
+                self._cache_index["entries"][path] = self._new_entry(
+                    sample, file_hash, mtime, self._make_cache_file(file_hash, resolution),
+                    pixels=False,
+                )
+                self._add_to_hash_index(file_hash, path)
+            return path, "indexed"
 
         # Dedup against existing entries with the same hash + resolution + build signature.
         if self._try_dedup(sample, file_hash, resolution, mtime):
@@ -931,7 +1096,6 @@ class SmartCache:
 
         cache_file = self._make_cache_file(file_hash, resolution)
         skin = bool(sample.get("skin_normalise", False))
-        bbox_sig = _bbox_sig(sample.get("face_bbox"))
         # .pt payload carries the tensor plus image-identity metadata. Usage fields
         # (label/split/concept_name) live in cache.json so dedup entries can each
         # carry their own view without rewriting the shared .pt.
@@ -965,30 +1129,17 @@ class SmartCache:
             return path, f"write_failed:{exc}"
 
         with self._index_lock:
-            self._cache_index["entries"][path] = {
-                "filename": os.path.basename(path),
-                "filepath": path,
-                "hash": file_hash,
-                "mtime": mtime,
-                "modeltype": self.modeltype,
-                "resolution": resolution,
-                "cache_file": cache_file,
-                "cache_version": CACHE_VERSION,
-                "label": _label_to_storage(sample.get("label", 0)),
-                "split": str(sample.get("split", "")),
-                "concept_name": str(sample.get("concept_name", "")),
-                "skin_normalise": skin,
-                "face_bbox_sig": bbox_sig,
-                "face_model_sig": self.face_model_sig,
-            }
+            self._cache_index["entries"][path] = self._new_entry(sample, file_hash, mtime, cache_file)
             self._add_to_hash_index(file_hash, path)
+            if transient:
+                self._transient_paths.add(path)
 
         return path, "built"
 
     def _build_many(
         self,
         samples: list[dict],
-        build_fn: Callable[[dict], np.ndarray],
+        build_one: Callable[[dict], tuple[str, str]],
         *,
         num_workers: int,
         stage_label: str,
@@ -1004,9 +1155,9 @@ class SmartCache:
 
         if num_workers <= 1:
             for sample in samples:
-                path, status = self._build_one(sample, build_fn)
+                path, status = build_one(sample)
                 done += 1
-                if status == "built":
+                if status in ("built", "indexed"):
                     pass
                 elif status == "dedup":
                     stats["cache_dedup_hits"] += 1
@@ -1031,12 +1182,12 @@ class SmartCache:
                     raise CachingStoppedException()
         else:
             with concurrent.futures.ThreadPoolExecutor(max_workers=num_workers) as executor:
-                futures = [executor.submit(self._build_one, s, build_fn) for s in samples]
+                futures = [executor.submit(build_one, s) for s in samples]
                 try:
                     for fut in concurrent.futures.as_completed(futures):
                         path, status = fut.result()
                         done += 1
-                        if status == "built":
+                        if status in ("built", "indexed"):
                             pass
                         elif status == "dedup":
                             stats["cache_dedup_hits"] += 1

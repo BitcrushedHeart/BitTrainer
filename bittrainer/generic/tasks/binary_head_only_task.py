@@ -21,6 +21,7 @@ from bittrainer.dataset import (
     effective_binary_neg_pos_ratio,
     resolution_ckpt_meta,
 )
+from bittrainer.cached_eval import _cached_batches, val_inputs_are_cache_inputs
 from bittrainer.embedding_cache import EmbeddingCache, cached_hashes_for_sig
 from bittrainer.generic.task import BestTracker, LoopSpec, TaskContext
 from bittrainer.generic.tasks.binary_task import BinaryTask
@@ -557,10 +558,51 @@ def _partition_explicit_negative_samples(
     return base, list(explicit_by_path.values())
 
 
+@torch.no_grad()
+def evaluate_binary_cached(
+    model: nn.Module,
+    features: torch.Tensor,
+    dataloader: DataLoader,
+    criterion: nn.Module,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> dict:
+    """:func:`bittrainer.trainer.evaluate` on stored val vectors (Bitcrush ISSUE-1941).
+
+    ``features[i]`` is the pooled vector of ``dataloader.dataset.samples[i]``,
+    made by the trunk *model* carries. Only the trunk is skipped: the batches
+    are the loader's own (see :mod:`bittrainer.cached_eval`), and the head,
+    autocast, loss and result are the image pass's.
+    """
+    model.eval()
+    total_loss = 0.0
+    all_probs: list[float] = []
+    all_labels: list[int] = []
+    num_batches = 0
+    for pooled, labels in _cached_batches(features, dataloader, device, multi_label=False):
+        labels = labels.to(device)
+        with torch.amp.autocast(
+            device_type=device.type, dtype=dtype, enabled=(dtype != torch.float32)
+        ):
+            logits = head_tail_logits(model, pooled)
+            loss = criterion(logits, labels)
+        all_probs.extend(torch.softmax(logits.float(), dim=1)[:, 1].cpu().tolist())
+        all_labels.extend(labels.cpu().tolist())
+        total_loss += loss.item()
+        num_batches += 1
+    return {
+        "val_loss": total_loss / max(num_batches, 1),
+        "probs": all_probs,
+        "labels": all_labels,
+        "kinds": bt._sample_kinds_in_loader_order(dataloader, len(all_labels)),
+    }
+
+
 class BinaryHeadOnlyTask(BinaryTask):
     """Run binary training without an image/backbone epoch loop."""
 
     trainer_name = "binary_head_only"
+    cache_pixels = False
 
     def __init__(self, config: bt.TrainConfig) -> None:
         super().__init__(config)
@@ -571,6 +613,9 @@ class BinaryHeadOnlyTask(BinaryTask):
         self.candidate_path: Path | None = None
         self.criterion: nn.Module | None = None
         self._cancelled = False
+        # Val vectors aligned with ``val_ds.samples``; None when a val image
+        # has no vector or the val set transforms its inputs.
+        self._val_features: torch.Tensor | None = None
 
     def _stop(self, ctx: TaskContext) -> bool:
         return bool(
@@ -578,6 +623,25 @@ class BinaryHeadOnlyTask(BinaryTask):
             or (ctx.stop_now_event is not None and ctx.stop_now_event.is_set())
             or (ctx.pause_event is not None and ctx.pause_event.is_set())
         )
+
+    def _val_pass(self, ctx: TaskContext, model: nn.Module) -> dict:
+        """One validation pass of *model*: on the stored vectors when its trunk
+        made them (the candidate, an incumbent on the same backbone), over the
+        images otherwise."""
+        if (
+            self._val_features is not None
+            and backbone_feature_hash(model) == self.backbone_hash
+        ):
+            return evaluate_binary_cached(
+                model, self._val_features, self._val_loader, self.criterion,
+                ctx.device, ctx.dtype,
+            )
+        return bt.evaluate(model, self._val_loader, self.criterion, ctx.device, ctx.dtype)
+
+    def _discard_run_pixels(self) -> None:
+        """Pixels a pass over the images built for this run go with it."""
+        if self.smart_cache is not None:
+            self.smart_cache.discard_transient()
 
     def fingerprint_init(self, ctx: TaskContext) -> None:
         # The cached probe is cheap to restart and has no optimizer-loop backup.
@@ -761,8 +825,11 @@ class BinaryHeadOnlyTask(BinaryTask):
             self._cancelled = True
             return
 
-        # One full-image pass keeps candidate/incumbent comparison identical to
-        # ordinary binary training; the backbone is not repeated per head epoch.
+        # Candidate and incumbent are compared as in ordinary binary training,
+        # on the stored val vectors when they are the image pass's inputs
+        # (ISSUE-1941); the loader then only supplies the batch order.
+        if len(x_val) == len(self.val_ds.samples) and val_inputs_are_cache_inputs(self.val_ds):
+            self._val_features = x_val
         val_loader = DataLoader(
             self.val_ds,
             # Capped at 64: this full-image backbone pass has no OOM backoff
@@ -775,9 +842,7 @@ class BinaryHeadOnlyTask(BinaryTask):
         )
         self._val_loader = val_loader
         self.criterion = nn.CrossEntropyLoss(label_smoothing=config.label_smoothing)
-        val_result = bt.evaluate(
-            model, val_loader, self.criterion, ctx.device, ctx.dtype
-        )
+        val_result = self._val_pass(ctx, model)
         self.candidate_metrics, _threshold = bt._tuned_val_metrics(val_result)
         self.candidate_metrics["val_loss"] = val_result["val_loss"]
 
@@ -821,6 +886,7 @@ class BinaryHeadOnlyTask(BinaryTask):
 
     def finalize(self, ctx, model, best: BestTracker, epochs_completed: int) -> dict:
         if self._cancelled:
+            self._discard_run_pixels()
             return {"cancelled": True, "mode": "head_only"}
 
         candidate_f1 = float(self.candidate_metrics.get("f1", 0.0))
@@ -839,7 +905,9 @@ class BinaryHeadOnlyTask(BinaryTask):
             epochs_completed=int(self.probe["epochs_completed"]),
             num_positives=self.num_positives,
             train_ds=self.train_ds,
+            evaluate_fn=lambda scored: self._val_pass(ctx, scored),
         )
+        self._discard_run_pixels()
         result["mode"] = "head_only"
         result["backbone_hash"] = self.backbone_hash
         result["embedding_cache_stats"] = self.embedding_cache_stats

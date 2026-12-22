@@ -296,7 +296,9 @@ class HeadOnlyTask(TrainingTask):
 
     def prepare_data(self, ctx: TaskContext) -> None:
         self.train_ds, self.val_ds, self.smart_cache, _bucket_counts = (
-            gt._prepare_datasets_and_cache(self.config, cb=ctx.cb, stop_event=ctx.stop_event)
+            gt._prepare_datasets_and_cache(
+                self.config, cb=ctx.cb, stop_event=ctx.stop_event, cache_pixels=False,
+            )
         )
         self.region_manifest = gt.resolve_region_manifest(self.config)
 
@@ -596,6 +598,7 @@ class HeadOnlyTask(TrainingTask):
     # -- finalisation ------------------------------------------------------
     def finalize(self, ctx: TaskContext, model, best: BestTracker, epochs_completed: int) -> dict:
         if self._cancelled:
+            self._discard_run_pixels()
             return {"cancelled": True, "mode": "head_only"}
 
         config = self.config
@@ -628,6 +631,7 @@ class HeadOnlyTask(TrainingTask):
             result["amp_dtype"] = "float16"
             result["lean_grn"] = self.lean_grn
         self._finalize_regions(ctx, result)
+        self._discard_run_pixels()
 
         promoted = result.get("promotion_reason") not in (None, "incumbent_wins")
         if self.head_search:
@@ -660,6 +664,11 @@ class HeadOnlyTask(TrainingTask):
             "best_epoch": self.probe["best_epoch"],
         })
         return result
+
+    def _discard_run_pixels(self) -> None:
+        """Pixels a pass over the images built for this run go with it (ISSUE-1941)."""
+        if self.smart_cache is not None:
+            self.smart_cache.discard_transient()
 
     def on_backups_deleted(self, ctx: TaskContext) -> None:
         """Head-only has no backups: straight after finalisation, the current
